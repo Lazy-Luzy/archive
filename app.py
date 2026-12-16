@@ -1,5 +1,5 @@
 """
-Архиватор заявлений — демо-сервис для курсовой работы.
+Архиватор заявлений — демо
 Асинхронная архивация (202 + фоновый воркер), синхронное восстановление,
 идемпотентность на уровне БД, журнал аудита, TTL-очистка.
 """
@@ -29,7 +29,7 @@ app = FastAPI(
 )
 
 
-# ---------- модели ----------
+# модели
 class ArchiveRequest(BaseModel):
     source_service_id: int
     application_type_id: int
@@ -45,7 +45,7 @@ class PolicyRequest(BaseModel):
     ttl_months: int = Field(ge=1)
 
 
-# ---------- утилиты ----------
+# утилиты
 def get_conn():
     return psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
 
@@ -59,10 +59,9 @@ def log_action(conn, app_id: int, action: str, actor: str, details: dict | None 
         )
 
 
-# ---------- запуск ----------
+# запуск
 @app.on_event("startup")
 def startup():
-    # ждём готовности базы (композиция поднимает сервисы параллельно)
     for _ in range(30):
         try:
             get_conn().close()
@@ -76,7 +75,7 @@ def startup():
     print("[startup] воркер запущен, хранилище:", STORAGE_DIR)
 
 
-# ---------- фоновый воркер (аналог очереди в прототипе) ----------
+# фоновый воркер
 def worker_loop():
     while True:
         try:
@@ -110,11 +109,10 @@ def process_pending():
         print(f"[worker] заявление #{row['id']} -> STORED")
 
 
-# ---------- API ----------
+# API
 @app.post("/api/v1/archive", status_code=202)
 def archive(req: ArchiveRequest, response: Response):
-    """Асинхронный приём заявления. Дубль по idempotency_key -> 200 без повторной работы."""
-    with get_conn() as conn, conn.cursor() as cur:
+       with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT ttl_months FROM archive_policy "
             "WHERE source_service_id = %s AND application_type_id = %s",
@@ -238,7 +236,7 @@ def upsert_policy(p: PolicyRequest):
 
 @app.post("/api/v1/jobs/cleanup")
 def cleanup():
-    """Батчевая очистка по TTL: до 10 000 записей за запуск (SLA демо)."""
+    """Батчевая очистка по TTL: до 10 000 записей за запуск."""
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT id, storage_path FROM archived_application "
