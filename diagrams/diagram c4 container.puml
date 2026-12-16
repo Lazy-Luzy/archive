@@ -1,0 +1,28 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+LAYOUT_WITH_LEGEND()
+
+title Уровень 2 — Container Diagram: внутреннее устройство «Архиватора заявлений»
+
+Person(admin, "Администратор системы", "Настройка политик, запуск заданий")
+
+System_Boundary(arch, "Архиватор заявлений") {
+    Container(api, "Archive API", "Kotlin/Java (Spring Boot) или Go", "REST API: приём заявлений, восстановление, политики, статусы заданий")
+    Container(worker, "Archive Worker", "Фоновый процесс", "Пакетная очистка по TTL, проверка целостности, ретраи, работа с DLQ")
+    ContainerDb(pg, "PostgreSQL", "Реляционная СУБД", "Метаданные заявлений, политики TTL, журнал аудита, очереди заданий")
+    ContainerDb(s3, "Архивное хранилище", "S3 / MinIO", "Бинарные тела заявлений, шифрование на стороне сервера, версияция объектов")
+    ContainerDb(queue, "Очередь сообщений", "RabbitMQ / Kafka", "События архивации, команды очистки, ack от источников, DLQ")
+}
+
+System_Ext(src, "Микросервисы-источники\n(Кредиты, Депозиты, Страхование)", "Хранят операционные данные, отправляют заявления на архивацию, подтверждают удаление")
+
+Rel(admin, api, "Управление политиками/заданиями", "HTTPS / OAuth2 + JWT")
+Rel(src, api, "POST /archive, GET /archive/restore", "HTTPS / mTLS")
+Rel(api, pg, "Чтение/запись метаданных и политик", "TLS")
+Rel(api, s3, "PUT/GET объектов заявлений", "S3 API / TLS")
+Rel(api, queue, "Публикация событий archive.received", "AMQP")
+Rel(worker, pg, "Пакеты на очистку, обновление статусов", "TLS")
+Rel(worker, s3, "Проверка целостности объектов", "S3 API / TLS")
+Rel(worker, queue, "Команды очистки, потребление ack", "AMQP")
+Rel(src, queue, "Ack archive.purged после удаления из своей БД", "AMQP / mTLS")
+@enduml
