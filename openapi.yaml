@@ -1,0 +1,209 @@
+openapi: 3.0.3
+info:
+  title: Application Archive Service API
+  description: >
+    Микросервис «Архиватор заявлений»: асинхронный приём заявлений на архивацию,
+    синхронное восстановление, управление политиками хранения (TTL) и
+    мониторинг фоновых задач очистки. Все эндпоинты защищены mTLS (сервисные
+    вызовы) либо OAuth2/JWT (админские).
+  version: 1.0.0
+servers:
+  - url: https://archive-service.internal.bank/api/v1
+tags:
+  - name: archive
+  - name: policies
+  - name: jobs
+paths:
+  /archive:
+    post:
+      tags: [archive]
+      operationId: submitForArchive
+      summary: Асинхронная архивация заявления
+      description: >
+        Принимает заявление от микросервиса-источника. Вызов не синхронно
+        копирует данные, а возвращает 202 Accepted: сервис сохраняет тело
+        в архивное хранилище (S3/MinIO), фиксирует метаданные и публикует
+        событие в очередь. Повторный вызов с тем же idempotency_key
+        возвращает 200 с уже созданной записью (идемпотентность).
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string, maxLength: 255 }
+          description: Дублирует поле idempotency_key тела запроса.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ArchiveRequest' }
+            example:
+              source_service_id: credits-service
+              application_type_id: loan_application
+              application_id: uuid-123
+              ttl_months: 36
+              idempotency_key: 8f1c0d2e-...-arch
+              data:
+                customer_id: c-77
+                amount: 150000
+      responses:
+        '202':
+          description: Заявление принято в очередь архивации
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArchiveAccepted' }
+        '200':
+          description: Дубликат — заявление с таким idempotency_key уже заархивировано
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArchiveAccepted' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413': { description: Тело заявления превышает лимит размера }
+        '503': { description: Архивное хранилище или очередь недоступны }
+  /archive/restore:
+    get:
+      tags: [archive]
+      operationId: restoreApplication
+      summary: Синхронное восстановление заявления
+      description: Возвращает тело заархивированного заявления. Синхронный вызов.
+      parameters:
+        - in: query
+          name: source_service_id
+          required: true
+          schema: { type: string, maxLength: 64 }
+        - in: query
+          name: application_id
+          required: true
+          schema: { type: string, maxLength: 128 }
+      responses:
+        '200':
+          description: Заявление восстановлено
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestoredApplication' }
+        '404':
+          description: Заявление не найдено (не архивировано или отсутствует)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Заявление уже удалено из архива по TTL
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /policies:
+    get:
+      tags: [policies]
+      operationId: listPolicies
+      summary: Список политик хранения (админ)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Policy' }
+    post:
+      tags: [policies]
+      operationId: upsertPolicy
+      summary: Создать/обновить TTL для пары (источник, тип заявления)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Policy' }
+      responses:
+        '200': { description: Политика сохранена }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /jobs:
+    post:
+      tags: [jobs]
+      operationId: startJob
+      summary: Запустить фоновое задание (например, очистку по TTL)
+      responses:
+        '202':
+          description: Задание запущено
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobStatus' }
+  /jobs/{jobId}:
+    get:
+      tags: [jobs]
+      operationId: getJobStatus
+      summary: Статус фонового задания
+      parameters:
+        - in: path
+          name: jobId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobStatus' }
+        '404': { description: Задание не найдено }
+components:
+  responses:
+    BadRequest:
+      description: Ошибка валидации
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Нет валидного mTLS-сертификата или JWT
+  schemas:
+    ArchiveRequest:
+      type: object
+      required: [source_service_id, application_type_id, application_id, data, idempotency_key]
+      properties:
+        source_service_id:  { type: string, maxLength: 64, example: credits-service }
+        application_type_id: { type: string, maxLength: 64, example: loan_application }
+        application_id:     { type: string, maxLength: 128, example: uuid-123 }
+        data:               { type: object, description: Тело заявления (JSON) }
+        ttl_months:
+          type: integer
+          minimum: 0
+          description: >
+            Опционально переопределяет TTL из политики для этой пары.
+            Если не указан — берётся значение archive_policy.
+        idempotency_key:    { type: string, maxLength: 255 }
+    ArchiveAccepted:
+      type: object
+      properties:
+        archive_id:  { type: string, format: uuid }
+        status:      { type: string, enum: [STORED] }
+        expires_at:  { type: string, format: date-time, nullable: true }
+    RestoredApplication:
+      type: object
+      properties:
+        source_service_id:   { type: string }
+        application_type_id: { type: string }
+        application_id:      { type: string }
+        archived_at:         { type: string, format: date-time }
+        data:                { type: object }
+    Policy:
+      type: object
+      required: [source_service_id, application_type_id]
+      properties:
+        source_service_id:   { type: string }
+        application_type_id: { type: string }
+        ttl_months:          { type: integer, minimum: 0, nullable: true,
+                               description: 'NULL = бессрочно' }
+        is_active:           { type: boolean, default: true }
+    JobStatus:
+      type: object
+      properties:
+        job_id:      { type: string, format: uuid }
+        job_type:    { type: string, enum: [PURGE_EXPIRED, INTEGRITY_CHECK] }
+        status:      { type: string, enum: [RUNNING, COMPLETED, FAILED] }
+        items_total: { type: integer }
+        items_done:  { type: integer }
+        started_at:  { type: string, format: date-time }
+        finished_at: { type: string, format: date-time, nullable: true }
+    Error:
+      type: object
+      properties:
+        code:    { type: string, example: ARCHIVE_NOT_FOUND }
+        message: { type: string }
