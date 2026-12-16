@@ -1,0 +1,60 @@
+@startuml
+title Архивация заявления: полный цикл от источника до архивного хранилища
+
+actor "Микросервис-источник\n(credits-service)" as Source
+participant "API Архиватора\n(REST)" as API
+database "PostgreSQL\n(метаданные)" as DB
+queue "Очередь\n(RabbitMQ/Kafka)" as Q
+participant "Archive Worker\n(фоновый обработчик)" as W
+database "S3 / MinIO\n(архивное хранилище)" as S3
+
+== Асинхронная архивация ==
+Source -> API : POST /api/v1/archive\n(заявление + idempotency_key)
+API -> API : Валидация схемы,\nавторизация (mTLS/JWT)
+API -> DB : SELECT по (source_service_id, idempotency_key)
+
+alt Ключ уже существует
+    API -> Source : 200 OK (существующий archive_id)
+else Новый запрос
+    API -> S3 : PUT object (тело заявления,\nserver-side encryption)
+    S3 --> API : 200 OK (object key, ETag)
+    API -> DB : INSERT archived_application\n(status=STORED, expires_at по политике)
+    API -> DB : INSERT archive_log (ARCHIVE_STORED)
+    API -> Q : publish archive.received\n(archive_id)
+    API -> Source : 202 Accepted (archive_id, expires_at)
+end
+
+== Пакетная очистка (по истечении TTL) ==
+note over W : Планировщик запускает задание PURGE_EXPIRED\n(например, раз в сутки, batch = 10 000)
+W -> DB : SELECT ... WHERE expires_at <= now()\nAND status = 'STORED' LIMIT 10000
+W -> DB : INSERT archive_job + archive_job_item
+W -> Q : publish archive.purge.request (batch)
+
+Source -> Q : consume archive.purge.request
+Source -> SourceDB : DELETE FROM applications WHERE id = ...
+Source -> Q : publish archive.purged.ack\n(archive_id)
+
+Q -> W : consume archive.purged.ack
+W -> S3 : HEAD object (проверка, что копия в архиве на месте)
+W -> DB : UPDATE status = 'PURGED'\nINSERT archive_log (PURGED)
+W -> DB : UPDATE archive_job_item / archive_job
+
+alt Нет ack от источника в течение таймаута
+    W -> Q : retry (backoff), после N попыток —\nDLQ + alert, status = PURGE_FAILED
+end
+
+== Синхронное восстановление ==
+Source -> API : GET /api/v1/archive/restore?...application_id=uuid-123
+API -> DB : SELECT по (source_service_id, source_application_id)
+
+alt status = 'STORED' или 'RESTORED'
+    API -> S3 : GET object
+    S3 --> API : тело заявления
+    API -> DB : UPDATE restored_at, INSERT archive_log (RESTORED)
+    API -> Source : 200 OK (тело заявления)
+else status = 'PURGED'
+    API -> Source : 409 Conflict (удалено по TTL)
+else Не найдено
+    API -> Source : 404 Not Found
+end
+@enduml
