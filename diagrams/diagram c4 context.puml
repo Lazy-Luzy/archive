@@ -1,0 +1,21 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+LAYOUT_WITH_LEGEND()
+
+title Уровень 1 — Context Diagram: Микросервис «Архиватор заявлений»
+
+Person(admin, "Администратор системы", "Настраивает политики хранения (TTL), запускает фоновые задания, контролирует аудит")
+
+System(archive, "Архиватор заявлений", "Единая точка приёма, хранения и восстановления заявлений. Управляет жизненным циклом данных по политикам TTL.")
+
+System_Ext(credits, "Микросервис «Кредиты»", "Источник заявлений на кредит")
+System_Ext(deposits, "Микросервис «Депозиты»", "Источник заявлений на вклады")
+System_Ext(insurance, "Микросервис «Страхование»", "Источник страховых заявлений")
+SystemDb_Ext(sourcedb, "БД микросервисов-источников", "Операционные БД, из которых данные удаляются после архивации")
+
+Rel(admin, archive, "Управление политиками и заданиями", "HTTPS / OAuth2")
+Rel(archive, credits, "REST: приём заявлений, восстановление", "mTLS")
+Rel(archive, deposits, "REST: приём заявлений, восстановление", "mTLS")
+Rel(archive, insurance, "REST: приём заявлений, восстановление", "mTLS")
+Rel(archive, sourcedb, "Пакетная очистка устаревших заявлений (через очередь)", "Сообщения")
+@enduml
